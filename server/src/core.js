@@ -120,6 +120,7 @@ class Hub {
     s.connected = false;
     s.send = null;
     s.disconnectedAt = this.now();
+    this.freezeBotsIfHost(s);
     if (s.group) this.cancelGroup(s.group, 'Matchmaking stopped: a party member disconnected.');
     if (s.partyCode) this.broadcastParty(this.parties.get(s.partyCode));
     this.broadcastPresence(s, false);
@@ -571,6 +572,17 @@ class Hub {
     for (const sid of m.humanSids) this.sendTo(this.sessions.get(sid), msg);
   }
 
+  // The bot host's client is the only thing running bot AI, so when that player leaves a live match
+  // the bots stop for the rest of the match. Everyone else is told once.
+  freezeBotsIfHost(s) {
+    const m = this.matches.get(s.matchId);
+    if (!m || m.over || m.botsFrozen || m.botHostSid !== s.sid) return;
+    m.botsFrozen = true;
+    for (const sid of m.humanSids) {
+      if (sid !== s.sid) this.sendTo(this.sessions.get(sid), { t: 'botHostLost', msg: 'The bot host left, so bots are frozen for the rest of this match.' });
+    }
+  }
+
   // ---- parties --------------------------------------------------------------
 
   joinParty(s, code) {
@@ -771,6 +783,7 @@ class Hub {
   // ---- match state ----------------------------------------------------------
 
   leaveMatchFor(s) {
+    this.freezeBotsIfHost(s);
     const m = this.matches.get(s.matchId);
     s.matchId = null;
     if (m) {

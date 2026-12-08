@@ -159,3 +159,47 @@ test('box: a round goes to the team that still has someone alive, and the first 
   assert.ok(end, 'match ends after 3 round wins');
   assert.equal(end.winner, mine);
 });
+
+test('when the bot host leaves a live match, bots freeze and everyone else is told once', () => {
+  const { client, advance } = setup();
+  const host = client('FreezeHostOne');
+  const other = client('FreezeOtherTwo');
+  host.send({ t: 'queueJoin', mode: 'br' });
+  other.send({ t: 'queueJoin', mode: 'br' });
+  advance(COUNTDOWN_MS);
+  assert.equal(host.last('match').botHost, true);
+  other.inbox.length = 0;
+
+  host.send({ t: 'leaveMatch' });
+  const notes = other.all('botHostLost');
+  assert.equal(notes.length, 1, 'other player is told the bots froze');
+  assert.match(notes[0].msg, /frozen/);
+
+  // A later leave by a non-host player does not repeat the notice.
+  other.send({ t: 'leaveMatch' });
+  assert.equal(other.all('botHostLost').length, 1);
+});
+
+test('the bot host disconnecting freezes the bots immediately, not after the reconnect window', () => {
+  const { hub, client, advance } = setup();
+  const host = client('FreezeHostThree');
+  const other = client('FreezeOtherFour');
+  host.send({ t: 'queueJoin', mode: 'br' });
+  other.send({ t: 'queueJoin', mode: 'br' });
+  advance(COUNTDOWN_MS);
+  other.inbox.length = 0;
+  hub.close(host.id);
+  assert.equal(other.all('botHostLost').length, 1);
+});
+
+test('a non-host player leaving does not freeze the bots', () => {
+  const { client, advance } = setup();
+  const host = client('FreezeHostFive');
+  const other = client('FreezeOtherSix');
+  host.send({ t: 'queueJoin', mode: 'br' });
+  other.send({ t: 'queueJoin', mode: 'br' });
+  advance(COUNTDOWN_MS);
+  host.inbox.length = 0;
+  other.send({ t: 'leaveMatch' });
+  assert.equal(host.all('botHostLost').length, 0);
+});

@@ -1844,6 +1844,7 @@ function netOn(m){
   case 'botShot':break;
   case 'outcome':if(m.kind==='roundEnd')netRoundEnd(m);break;
   case 'matchEnd':netMatchEnd(m);break;
+  case 'botHostLost':NET.botsFrozen=true;toast(m.msg);break;
   case 'error':netError(m);break;
  }
 }

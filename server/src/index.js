@@ -11,7 +11,7 @@ const { Hub } = require('./core');
 
 const PORT = Number(process.env.PORT) || 8787;
 const MODE = process.env.TROPIX_MODE === 'lan' ? 'lan' : 'internet';
-const VERSION = '0.3.0'; // server-owned bots and outcome
+const VERSION = '0.3.1'; // server-owned bots and outcome
 const MAX_MSGS_PER_SEC = 80;
 const TICK_MS = 250;
 const HEARTBEAT_MS = 15000;
