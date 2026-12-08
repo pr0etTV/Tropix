@@ -92,6 +92,10 @@ class Hub {
       queueLeave: this.onQueueLeave,
       leaveMatch: this.onLeaveMatch,
       friendsStatus: this.onFriendsStatus,
+      pos: this.onPos,
+      shot: this.onShot,
+      hit: this.onHit,
+      died: this.onDied,
       ping: (conn, msg) => conn.send({ t: 'pong', ts: msg.ts }),
     };
   }
@@ -331,6 +335,89 @@ class Hub {
     conn.send({ t: 'friendsStatus', online });
   }
 
+// ---- gameplay sync (in-match relay + validation) ----
+  matchCtx(conn) {
+    const s = this.sess(conn);
+    const m = this.matches.get(s.matchId);
+    if (!m) throw new ProtoError('not_in_match', 'You are not in a match.');
+    const entry = m.roster.find((e) => e.sid === s.sid);
+    if (!entry || entry.left) throw new ProtoError('not_in_match', 'You are not in a match.');
+    return { s, m, entry };
+  }
+
+  // Fixed-window rate limit per session and message kind. Returns false when the message should be dropped.
+  rateOk(s, kind, perSecond) {
+    const now = this.now();
+    s.rate = s.rate || {};
+    const r = s.rate[kind] || { start: now, count: 0 };
+    if (now - r.start >= 1000) {
+      r.start = now;
+      r.count = 0;
+    }
+    r.count++;
+    s.rate[kind] = r;
+    return r.count <= perSecond;
+  }
+
+  relayToMatch(m, fromSid, msg) {
+    for (const sid of m.humanSids) if (sid !== fromSid) this.sendTo(this.sessions.get(sid), msg);
+  }
+
+  onPos(conn, msg) {
+    const { s, m, entry } = this.matchCtx(conn);
+    if (!this.rateOk(s, 'pos', 20)) return;
+    const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+    if (!['x', 'y', 'z', 'yaw', 'pitch', 'hp', 'sh'].every((k) => isNum(msg[k]))) throw new ProtoError('bad_pos', 'Invalid position update.');
+    if (Math.abs(msg.x) > 500 || Math.abs(msg.z) > 500 || msg.y < -50 || msg.y > 300) throw new ProtoError('bad_pos', 'Position out of bounds.');
+    const state = {
+      t: 'peer',
+      name: s.name,
+      x: msg.x,
+      y: msg.y,
+      z: msg.z,
+      yaw: msg.yaw,
+      pitch: msg.pitch,
+      crouch: !!msg.crouch,
+      air: !!msg.air,
+      cur: typeof msg.cur === 'string' && msg.cur.length <= 12 ? msg.cur : 'pick',
+      alive: !!msg.alive,
+      hp: Math.max(0, Math.min(150, msg.hp)),
+      sh: Math.max(0, Math.min(200, msg.sh)),
+    };
+    entry.alive = state.alive;
+    this.relayToMatch(m, s.sid, state);
+  }
+
+  onShot(conn, msg) {
+    const { s, m } = this.matchCtx(conn);
+    if (!this.rateOk(s, 'shot', 30)) return;
+    const vec = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 500);
+    if (!vec(msg.o) || !vec(msg.d)) return;
+    const w = typeof msg.w === 'string' && msg.w.length <= 12 ? msg.w : 'ar';
+    this.relayToMatch(m, s.sid, { t: 'peerShot', name: s.name, o: msg.o, d: msg.d, w });
+  }
+
+  onHit(conn, msg) {
+    const { s, m, entry } = this.matchCtx(conn);
+    if (!this.rateOk(s, 'hit', 40)) return;
+    const target = this.byName.get(String(msg.name || '').toLowerCase());
+    const te = target && target.matchId === m.id ? m.roster.find((e) => e.sid === target.sid) : null;
+    if (!te || te.left || te.sid === s.sid) return; // not a human in this match
+    if (te.team === entry.team) return; // no friendly fire
+    if (!te.alive) return;
+    if (!Number.isInteger(msg.dmg) || msg.dmg < 1 || msg.dmg > 200) return;
+    const w = typeof msg.w === 'string' && msg.w.length <= 12 ? msg.w : 'ar';
+    this.sendTo(target, { t: 'hurt', from: s.name, dmg: msg.dmg, head: !!msg.head, w });
+  }
+
+  onDied(conn, msg) {
+    const { s, m, entry } = this.matchCtx(conn);
+    if (!this.rateOk(s, 'died', 10)) return;
+    entry.alive = false;
+    const by = typeof msg.by === 'string' ? msg.by.slice(0, 20) : 'Unknown';
+    this.relayToMatch(m, s.sid, { t: 'elim', victim: s.name, by });
+  }
+
   // ---- parties --------------------------------------------------------------
 
   joinParty(s, code) {
@@ -443,10 +530,10 @@ class Hub {
     const roster = [];
     teams.forEach((t, ti) => {
       for (const e of t) {
-        roster.push(e.bot ? { team: ti, name: e.name, bot: true, sid: null } : { team: ti, name: this.sessions.get(e.sid).name, bot: false, sid: e.sid });
+        roster.push(e.bot ? { team: ti, name: e.name, bot: true, sid: null } : { team: ti, name: this.sessions.get(e.sid).name, bot: false, sid: e.sid, alive: true });
       }
     });
-    const match = { id: matchId, mode: q.mode, startedAt: now, roster, humanSids: new Set() };
+    const match = { id: matchId, mode: q.mode, startedAt: now, roster, humanSids: new Set(), seed: crypto.randomInt(2 ** 31 - 1) };
     this.matches.set(matchId, match);
 
     q.groups = q.groups.filter((g) => !placed.includes(g));
@@ -539,6 +626,7 @@ class Hub {
     return {
       matchId: m.id,
       mode: m.mode,
+      seed: m.seed,
       team: me ? me.team : null,
       roster: m.roster.map((e) => {
         if (e.bot) return { team: e.team, name: e.name, bot: true };

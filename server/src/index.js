@@ -11,7 +11,8 @@ const { Hub } = require('./core');
 
 const PORT = Number(process.env.PORT) || 8787;
 const MODE = process.env.TROPIX_MODE === 'lan' ? 'lan' : 'internet';
-const MAX_MSGS_PER_SEC = 30;
+const VERSION = '0.2.0'; // gameplay sync
+const MAX_MSGS_PER_SEC = 80;
 const TICK_MS = 250;
 const HEARTBEAT_MS = 15000;
 
@@ -20,7 +21,7 @@ const hub = new Hub({ mode: MODE });
 const server = http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, network: MODE }));
+    res.end(JSON.stringify({ ok: true, network: MODE, version: VERSION }));
     return;
   }
   res.writeHead(404);
