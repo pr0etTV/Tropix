@@ -1621,7 +1621,7 @@ function enterLobby(){$('#boot').hidden=true;if(!R)initRenderer();initLobbyScene
  if(G){if(!ACC.some(a=>a.toLowerCase()===G.name.toLowerCase())){ACC.push(G.name);saveAccounts()}enterLobby()}else{$('#boot').hidden=false;inp.focus()}})();
 
 /* ---- online lobby client: real WebSocket connection to server/ (parties, invites, matchmaking, LAN) ---- */
-const DEFAULT_SERVER='ws://localhost:8787';
+const DEFAULT_SERVER='wss://tropix-lobby.onrender.com';
 const netEsc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const netTokenKey=url=>'tropix.token|'+url;
 function netStatusShort(){return NET.status==='online'?'Online ('+(NET.network==='lan'?'LAN':'internet')+')':NET.status==='connecting'?'Connecting':NET.status==='reconnecting'?'Reconnecting':'Offline (practice)'}
