@@ -1,0 +1,619 @@
+'use strict';
+// Server-authoritative party + matchmaking core. No sockets in here: the
+// transport (index.js) feeds messages in and sends outbound objects through
+// the per-connection `send` callback. Time is injected so tests can drive it.
+
+const crypto = require('node:crypto');
+
+const MODES = {
+  duel: { id: 'duel', size: 2, teamSize: 1, maxParty: 1 },
+  box: { id: 'box', size: 4, teamSize: 2, maxParty: 2 },
+  br: { id: 'br', size: 10, teamSize: 2, maxParty: 2 },
+};
+
+const PARTY_CAP = 4;
+const COUNTDOWN_MS = 10000; // bots fill the lobby this long after matchmaking starts
+const GRACE_MS = 30000; // disconnected players may reconnect within this window
+const PARTY_IDLE_MS = 30 * 60000; // parties with no activity expire
+const EXPIRED_MEMORY_MS = 60 * 60000; // how long an expired code is remembered
+const INVITE_TTL_MS = 60000;
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CODE_LEN = 6;
+const NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
+const COS_RE = /^[a-z0-9_-]{1,32}$/;
+const BOT_NAMES = ['Viper', 'Rook', 'Nova', 'Kodiak', 'Ember', 'Sable', 'Jinx', 'Raptor', 'Quill', 'Vortex', 'Onyx', 'Havoc', 'Pixel', 'Tango', 'Zephyr', 'Maverick', 'Ghost', 'Blaze', 'Falcon', 'Atlas'];
+
+class ProtoError extends Error {
+  constructor(code, msg) {
+    super(msg || code);
+    this.code = code;
+  }
+}
+
+function sanitizeCos(c) {
+  const out = { skin: 'default', pick: 'default', wrap: 'default' };
+  if (c && typeof c === 'object') {
+    for (const k of Object.keys(out)) {
+      if (typeof c[k] === 'string' && COS_RE.test(c[k])) out[k] = c[k];
+    }
+  }
+  return out;
+}
+
+function normalizeCode(code) {
+  if (typeof code !== 'string') throw new ProtoError('bad_code', 'Enter a 6-character party code.');
+  const c = code.trim().toUpperCase();
+  if (c.length !== CODE_LEN || ![...c].every((ch) => CODE_CHARS.includes(ch))) {
+    throw new ProtoError('bad_code', 'Enter a 6-character party code.');
+  }
+  return c;
+}
+
+// Greedy team placement. Groups (parties or solo players) are placed largest
+// first so a party is never split. Each group is <= teamSize, so every group
+// that fits the total capacity also fits a team.
+function buildTeams(cfg, groups) {
+  const teams = Array.from({ length: cfg.size / cfg.teamSize }, () => []);
+  const placed = [];
+  const sorted = [...groups].sort((a, b) => b.sids.length - a.sids.length || a.queuedAt - b.queuedAt);
+  for (const g of sorted) {
+    const ti = teams.findIndex((t) => cfg.teamSize - t.length >= g.sids.length);
+    if (ti < 0) continue;
+    for (const sid of g.sids) teams[ti].push({ sid });
+    placed.push(g);
+  }
+  return { teams, placed };
+}
+
+class Hub {
+  constructor(opts = {}) {
+    this.mode = opts.mode === 'lan' ? 'lan' : 'internet';
+    this.now = opts.now || (() => Date.now());
+    this.conns = new Map(); // connId -> { send, sid }
+    this.sessions = new Map(); // sid -> session
+    this.byToken = new Map(); // token -> session
+    this.byName = new Map(); // lowercase name -> session
+    this.parties = new Map(); // code -> party
+    this.expired = new Map(); // code -> expiredAt
+    this.queues = new Map(); // mode -> { mode, groups, startedAt, lastKey }
+    this.matches = new Map(); // matchId -> match
+    this.nextConn = 1;
+    this.lastStatsAt = -Infinity;
+    this.handlers = {
+      hello: this.onHello,
+      partyCreate: this.onPartyCreate,
+      partyJoin: this.onPartyJoin,
+      partyLeave: this.onPartyLeave,
+      partyKick: this.onPartyKick,
+      partyPromote: this.onPartyPromote,
+      partyInvite: this.onPartyInvite,
+      inviteRespond: this.onInviteRespond,
+      queueJoin: this.onQueueJoin,
+      queueLeave: this.onQueueLeave,
+      leaveMatch: this.onLeaveMatch,
+      friendsStatus: this.onFriendsStatus,
+      ping: (conn, msg) => conn.send({ t: 'pong', ts: msg.ts }),
+    };
+  }
+
+  // ---- connection lifecycle -------------------------------------------------
+
+  open(send) {
+    const id = this.nextConn++;
+    this.conns.set(id, { send, sid: null });
+    return id;
+  }
+
+  close(connId) {
+    const conn = this.conns.get(connId);
+    this.conns.delete(connId);
+    if (!conn || !conn.sid) return;
+    const s = this.sessions.get(conn.sid);
+    if (!s || s.send !== conn.send) return; // socket was superseded by a reconnect
+    s.connected = false;
+    s.send = null;
+    s.disconnectedAt = this.now();
+    if (s.group) this.cancelGroup(s.group, 'Matchmaking stopped: a party member disconnected.');
+    if (s.partyCode) this.broadcastParty(this.parties.get(s.partyCode));
+    this.broadcastPresence(s, false);
+  }
+
+  message(connId, msg) {
+    const conn = this.conns.get(connId);
+    if (!conn) return;
+    try {
+      if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') throw new ProtoError('bad_message', 'Malformed message.');
+      const h = this.handlers[msg.t];
+      if (!h) throw new ProtoError('unknown_type', 'Unknown message type.');
+      if (msg.t !== 'hello' && msg.t !== 'ping' && !conn.sid) throw new ProtoError('not_logged_in', 'Send hello first.');
+      h.call(this, conn, msg);
+    } catch (e) {
+      if (e instanceof ProtoError) {
+        conn.send({ t: 'error', code: e.code, msg: e.message });
+      } else {
+        console.error('[server] handler failed', e);
+        conn.send({ t: 'error', code: 'server_error', msg: 'Something went wrong on the server.' });
+      }
+    }
+  }
+
+  // Called from a timer. Handles reconnect expiry, idle parties, and matchmaking.
+  stats() {
+    const online = [...this.sessions.values()].filter((s) => s.connected).length;
+    return { online, rooms: this.matches.size, parties: this.parties.size };
+  }
+
+  tick() {
+    const now = this.now();
+    if (now - this.lastStatsAt >= 5000) {
+      this.lastStatsAt = now;
+      const stats = { t: 'stats', ...this.stats() };
+      for (const s of this.sessions.values()) this.sendTo(s, stats);
+    }
+    for (const s of [...this.sessions.values()]) {
+      if (!s.connected && now - s.disconnectedAt >= GRACE_MS) this.removeSession(s);
+    }
+    for (const party of [...this.parties.values()]) {
+      if (now - party.lastActivity >= PARTY_IDLE_MS) this.expireParty(party, 'Your party expired after 30 minutes of inactivity.');
+    }
+    for (const [code, at] of [...this.expired]) {
+      if (now - at >= EXPIRED_MEMORY_MS) this.expired.delete(code);
+    }
+    for (const q of [...this.queues.values()]) this.processQueue(q, now);
+    for (const [id, m] of [...this.matches]) {
+      if (m.humanSids.size === 0) this.matches.delete(id);
+    }
+  }
+
+  // ---- handlers -------------------------------------------------------------
+
+  onHello(conn, msg) {
+    if (conn.sid) throw new ProtoError('already_hello', 'Already logged in.');
+    const cos = sanitizeCos(msg.cos);
+    if (typeof msg.token === 'string' && this.byToken.has(msg.token)) {
+      const s = this.byToken.get(msg.token);
+      if (s.connected) throw new ProtoError('session_active', 'You are already connected in another window.');
+      s.connected = true;
+      s.send = conn.send;
+      s.disconnectedAt = null;
+      s.cos = cos;
+      conn.sid = s.sid;
+      conn.send(this.welcome(s));
+      this.broadcastPresence(s, true);
+      if (s.partyCode) this.broadcastParty(this.parties.get(s.partyCode));
+      return;
+    }
+    if (typeof msg.name !== 'string' || !NAME_RE.test(msg.name)) {
+      throw new ProtoError('bad_name', 'Names are 3-16 characters: letters, numbers or underscores.');
+    }
+    const lname = msg.name.toLowerCase();
+    if (this.byName.has(lname)) throw new ProtoError('name_taken', 'That name is already online.');
+    const s = {
+      sid: crypto.randomUUID(),
+      token: crypto.randomBytes(16).toString('hex'),
+      name: msg.name,
+      cos,
+      connected: true,
+      send: conn.send,
+      disconnectedAt: null,
+      partyCode: null,
+      invites: new Map(),
+      group: null,
+      matchId: null,
+    };
+    this.sessions.set(s.sid, s);
+    this.byToken.set(s.token, s);
+    this.byName.set(lname, s);
+    conn.sid = s.sid;
+    conn.send(this.welcome(s));
+  }
+
+  onPartyCreate(conn) {
+    const s = this.sess(conn);
+    if (s.partyCode) throw new ProtoError('already_in_party', 'Leave your current party first.');
+    const code = this.newCode();
+    const party = { code, leaderSid: s.sid, members: [s.sid], group: null, lastActivity: this.now() };
+    this.parties.set(code, party);
+    s.partyCode = code;
+    this.broadcastParty(party);
+  }
+
+  onPartyJoin(conn, msg) {
+    this.joinParty(this.sess(conn), normalizeCode(msg.code));
+  }
+
+  onPartyLeave(conn) {
+    const s = this.sess(conn);
+    if (!s.partyCode) throw new ProtoError('not_in_party', 'You are not in a party.');
+    this.leaveParty(s, false);
+    conn.send({ t: 'partyLeft' });
+  }
+
+  onPartyKick(conn, msg) {
+    const s = this.sess(conn);
+    const party = this.myParty(s);
+    if (party.leaderSid !== s.sid) throw new ProtoError('not_leader', 'Only the party leader can kick players.');
+    const target = this.memberByName(party, msg.name);
+    if (target === s) throw new ProtoError('bad_target', 'You cannot kick yourself. Use Leave instead.');
+    this.leaveParty(target, false);
+    this.sendTo(target, { t: 'kicked', code: party.code });
+    this.sendTo(target, { t: 'partyLeft' });
+  }
+
+  onPartyPromote(conn, msg) {
+    const s = this.sess(conn);
+    const party = this.myParty(s);
+    if (party.leaderSid !== s.sid) throw new ProtoError('not_leader', 'Only the party leader can promote players.');
+    const target = this.memberByName(party, msg.name);
+    party.leaderSid = target.sid;
+    party.lastActivity = this.now();
+    this.broadcastParty(party);
+  }
+
+  onPartyInvite(conn, msg) {
+    const s = this.sess(conn);
+    const party = this.myParty(s);
+    const target = this.byName.get(String(msg.name || '').toLowerCase());
+    if (!target || !target.connected) throw new ProtoError('player_offline', 'That player is not online.');
+    if (target === s) throw new ProtoError('bad_target', 'That is you.');
+    if (target.partyCode === party.code) throw new ProtoError('already_in_party', 'That player is already in your party.');
+    if (target.partyCode) throw new ProtoError('target_in_party', 'That player is already in another party.');
+    if (party.members.length >= PARTY_CAP) throw new ProtoError('party_full', 'Your party is full.');
+    target.invites.set(party.code, { from: s.name, expires: this.now() + INVITE_TTL_MS });
+    this.sendTo(target, { t: 'invite', code: party.code, from: s.name, expiresIn: INVITE_TTL_MS });
+    conn.send({ t: 'notice', msg: 'Invite sent to ' + target.name + '.' });
+  }
+
+  onInviteRespond(conn, msg) {
+    const s = this.sess(conn);
+    const code = normalizeCode(msg.code);
+    const inv = s.invites.get(code);
+    s.invites.delete(code);
+    if (!inv || this.now() > inv.expires) throw new ProtoError('invite_expired', 'That invite has expired.');
+    if (!msg.accept) return;
+    this.joinParty(s, code);
+  }
+
+  onQueueJoin(conn, msg) {
+    const s = this.sess(conn);
+    const cfg = MODES[msg.mode];
+    if (!cfg) throw new ProtoError('bad_mode', 'Unknown game mode.');
+    if (s.matchId) throw new ProtoError('in_match', 'You are already in a match.');
+    if (s.group) throw new ProtoError('already_queued', 'Already searching for a match.');
+    let sids;
+    if (s.partyCode) {
+      const party = this.parties.get(s.partyCode);
+      if (party.leaderSid !== s.sid) throw new ProtoError('not_leader', 'Only the party leader can start matchmaking.');
+      if (party.members.length > cfg.maxParty) throw new ProtoError('party_too_big', 'Your party is too big for this mode.');
+      sids = [...party.members];
+    } else {
+      sids = [s.sid];
+    }
+    for (const sid of sids) {
+      const m = this.sessions.get(sid);
+      if (!m.connected) throw new ProtoError('member_offline', 'A party member is offline.');
+      if (m.matchId) throw new ProtoError('in_match', 'A party member is already in a match.');
+    }
+    let q = this.queues.get(cfg.id);
+    if (!q) {
+      q = { mode: cfg.id, groups: [], startedAt: this.now(), lastKey: null };
+      this.queues.set(cfg.id, q);
+    }
+    const party = s.partyCode ? this.parties.get(s.partyCode) : null;
+    const group = { mode: cfg.id, sids, queuedAt: this.now(), partyCode: party ? party.code : null };
+    q.groups.push(group);
+    for (const sid of sids) this.sessions.get(sid).group = group;
+    if (party) {
+      party.group = group;
+      party.lastActivity = this.now();
+    }
+    this.processQueue(q, this.now());
+  }
+
+  onQueueLeave(conn) {
+    const s = this.sess(conn);
+    if (!s.group) throw new ProtoError('not_queued', 'You are not searching for a match.');
+    this.cancelGroup(s.group, null);
+  }
+
+  onLeaveMatch(conn) {
+    const s = this.sess(conn);
+    if (!s.matchId) throw new ProtoError('not_in_match', 'You are not in a match.');
+    this.leaveMatchFor(s);
+  }
+
+  onFriendsStatus(conn, msg) {
+    const names = Array.isArray(msg.names) ? msg.names.slice(0, 200) : [];
+    const online = names.filter((n) => typeof n === 'string').filter((n) => {
+      const s = this.byName.get(n.toLowerCase());
+      return !!(s && s.connected);
+    });
+    conn.send({ t: 'friendsStatus', online });
+  }
+
+  // ---- parties --------------------------------------------------------------
+
+  joinParty(s, code) {
+    const party = this.parties.get(code);
+    if (!party) {
+      const at = this.expired.get(code);
+      if (at !== undefined && this.now() - at < EXPIRED_MEMORY_MS) {
+        throw new ProtoError('party_expired', 'That party code has expired.');
+      }
+      throw new ProtoError('party_not_found', 'No party with that code.');
+    }
+    if (party.members.includes(s.sid)) {
+      this.sendPartyTo(s, party);
+      return;
+    }
+    if (s.partyCode) throw new ProtoError('already_in_party', 'Leave your current party first.');
+    if (party.group) throw new ProtoError('party_in_queue', 'That party is searching for a match.');
+    if (party.members.length >= PARTY_CAP) throw new ProtoError('party_full', 'That party is full.');
+    if (s.matchId) throw new ProtoError('in_match', 'Finish your match first.');
+    party.members.push(s.sid);
+    s.partyCode = code;
+    party.lastActivity = this.now();
+    this.broadcastParty(party);
+  }
+
+  leaveParty(s, expireIfEmpty) {
+    const code = s.partyCode;
+    if (!code) return;
+    const party = this.parties.get(code);
+    s.partyCode = null;
+    if (!party) return;
+    if (party.group) this.cancelGroup(party.group, 'Matchmaking stopped: the party changed.');
+    party.members = party.members.filter((sid) => sid !== s.sid);
+    if (party.members.length === 0) {
+      this.parties.delete(code);
+      if (expireIfEmpty) this.expired.set(code, this.now());
+      return;
+    }
+    if (party.leaderSid === s.sid) party.leaderSid = party.members[0];
+    party.lastActivity = this.now();
+    this.broadcastParty(party);
+  }
+
+  expireParty(party, text) {
+    for (const sid of [...party.members]) {
+      const m = this.sessions.get(sid);
+      if (m && m.connected) this.sendTo(m, { t: 'partyLeft', reason: 'expired', msg: text });
+      if (m) m.partyCode = null;
+    }
+    if (party.group) this.cancelGroup(party.group, null);
+    party.members = [];
+    this.parties.delete(party.code);
+    this.expired.set(party.code, this.now());
+  }
+
+  myParty(s) {
+    if (!s.partyCode) throw new ProtoError('not_in_party', 'You are not in a party.');
+    return this.parties.get(s.partyCode);
+  }
+
+  memberByName(party, name) {
+    const m = party.members.map((sid) => this.sessions.get(sid)).find((x) => x && x.name.toLowerCase() === String(name || '').toLowerCase());
+    if (!m) throw new ProtoError('not_member', 'That player is not in your party.');
+    return m;
+  }
+
+  newCode() {
+    for (let i = 0; i < 1000; i++) {
+      let code = '';
+      for (let j = 0; j < CODE_LEN; j++) code += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
+      if (!this.parties.has(code) && !this.expired.has(code)) return code;
+    }
+    throw new ProtoError('server_busy', 'Could not create a party right now. Try again.');
+  }
+
+  // ---- matchmaking ----------------------------------------------------------
+
+  processQueue(q, now) {
+    const cfg = MODES[q.mode];
+    const humans = q.groups.reduce((n, g) => n + g.sids.length, 0);
+    if (humans === 0) {
+      this.queues.delete(q.mode);
+      return;
+    }
+    const full = humans >= cfg.size;
+    const secondsLeft = full ? 0 : Math.max(0, Math.ceil((COUNTDOWN_MS - (now - q.startedAt)) / 1000));
+    if (!full && secondsLeft > 0) {
+      const key = humans + ':' + secondsLeft;
+      if (key !== q.lastKey) {
+        q.lastKey = key;
+        this.broadcastQueue(q, secondsLeft);
+      }
+      return;
+    }
+    this.startMatch(q, now);
+  }
+
+  startMatch(q, now) {
+    const cfg = MODES[q.mode];
+    const { teams, placed } = buildTeams(cfg, q.groups);
+    const taken = new Set(this.byName.keys());
+    for (const t of teams) {
+      for (const e of t) taken.add(this.sessions.get(e.sid).name.toLowerCase());
+    }
+    // Bots only fill seats left open after the countdown (or when the lobby is full, there are none).
+    for (const t of teams) {
+      while (t.length < cfg.teamSize) t.push({ bot: true, name: this.botName(taken) });
+    }
+    const matchId = crypto.randomUUID();
+    const roster = [];
+    teams.forEach((t, ti) => {
+      for (const e of t) {
+        roster.push(e.bot ? { team: ti, name: e.name, bot: true, sid: null } : { team: ti, name: this.sessions.get(e.sid).name, bot: false, sid: e.sid });
+      }
+    });
+    const match = { id: matchId, mode: q.mode, startedAt: now, roster, humanSids: new Set() };
+    this.matches.set(matchId, match);
+
+    q.groups = q.groups.filter((g) => !placed.includes(g));
+    for (const g of placed) {
+      if (g.partyCode) {
+        const p = this.parties.get(g.partyCode);
+        if (p && p.group === g) p.group = null;
+      }
+      for (const sid of g.sids) {
+        const s = this.sessions.get(sid);
+        s.group = null;
+        s.matchId = matchId;
+        match.humanSids.add(sid);
+      }
+    }
+    for (const sid of match.humanSids) {
+      const s = this.sessions.get(sid);
+      this.sendTo(s, { t: 'match', ...this.matchView(s) });
+    }
+    for (const g of placed) if (g.partyCode) this.broadcastParty(this.parties.get(g.partyCode));
+
+    if (q.groups.length === 0) {
+      this.queues.delete(q.mode);
+    } else {
+      q.startedAt = now;
+      q.lastKey = null;
+      this.processQueue(q, now);
+    }
+  }
+
+  botName(taken) {
+    for (let i = 0; i < 500; i++) {
+      const n = BOT_NAMES[crypto.randomInt(BOT_NAMES.length)] + (10 + crypto.randomInt(90));
+      if (!taken.has(n.toLowerCase())) {
+        taken.add(n.toLowerCase());
+        return n;
+      }
+    }
+    throw new ProtoError('server_busy', 'Could not name bots.');
+  }
+
+  cancelGroup(group, notice) {
+    const q = this.queues.get(group.mode);
+    if (q) {
+      q.groups = q.groups.filter((g) => g !== group);
+      if (q.groups.length === 0) this.queues.delete(group.mode);
+      else q.lastKey = null;
+    }
+    for (const sid of group.sids) {
+      const s = this.sessions.get(sid);
+      if (!s) continue;
+      if (s.group === group) s.group = null;
+      if (notice) this.sendTo(s, { t: 'notice', msg: notice });
+      this.sendTo(s, { t: 'queue', mode: null });
+    }
+    if (group.partyCode) {
+      const p = this.parties.get(group.partyCode);
+      if (p && p.group === group) {
+        p.group = null;
+        this.broadcastParty(p);
+      }
+    }
+  }
+
+  broadcastQueue(q, secondsLeft) {
+    const humans = q.groups.reduce((n, g) => n + g.sids.length, 0);
+    for (const g of q.groups) {
+      for (const sid of g.sids) {
+        this.sendTo(this.sessions.get(sid), { t: 'queue', mode: q.mode, humans, capacity: MODES[q.mode].size, secondsLeft });
+      }
+    }
+  }
+
+  // ---- match state ----------------------------------------------------------
+
+  leaveMatchFor(s) {
+    const m = this.matches.get(s.matchId);
+    s.matchId = null;
+    if (m) {
+      m.humanSids.delete(s.sid);
+      for (const e of m.roster) if (e.sid === s.sid) e.left = true;
+      for (const sid of m.humanSids) this.sendTo(this.sessions.get(sid), { t: 'presence', matchId: m.id, name: s.name, online: false, left: true });
+    }
+  }
+
+  matchView(s) {
+    const m = this.matches.get(s.matchId);
+    if (!m) return null;
+    const me = m.roster.find((e) => e.sid === s.sid);
+    return {
+      matchId: m.id,
+      mode: m.mode,
+      team: me ? me.team : null,
+      roster: m.roster.map((e) => {
+        if (e.bot) return { team: e.team, name: e.name, bot: true };
+        const p = this.sessions.get(e.sid);
+        return { team: e.team, name: e.name, bot: false, online: !!(p && p.connected), left: !!e.left, cos: p ? p.cos : null };
+      }),
+    };
+  }
+
+  // ---- messaging helpers ----------------------------------------------------
+
+  sess(conn) {
+    const s = this.sessions.get(conn.sid);
+    if (!s) throw new ProtoError('not_logged_in', 'Send hello first.');
+    return s;
+  }
+
+  sendTo(s, msg) {
+    if (s && s.connected && s.send) s.send(msg);
+  }
+
+  welcome(s) {
+    const party = s.partyCode ? this.parties.get(s.partyCode) : null;
+    return {
+      t: 'welcome',
+      token: s.token,
+      name: s.name,
+      network: this.mode,
+      party: party ? this.partyPayload(party) : null,
+      match: this.matchView(s),
+    };
+  }
+
+  partyPayload(party) {
+    const members = party.members.map((sid) => {
+      const m = this.sessions.get(sid);
+      return { name: m.name, online: m.connected, leader: sid === party.leaderSid, cos: m.cos };
+    });
+    const leader = this.sessions.get(party.leaderSid);
+    let queue = null;
+    if (party.group) {
+      const q = this.queues.get(party.group.mode);
+      if (q) {
+        const humans = q.groups.reduce((n, g) => n + g.sids.length, 0);
+        queue = { mode: q.mode, humans, capacity: MODES[q.mode].size };
+      }
+    }
+    return { code: party.code, leader: leader.name, members, queue, capacity: PARTY_CAP };
+  }
+
+  sendPartyTo(s, party) {
+    this.sendTo(s, { t: 'party', ...this.partyPayload(party) });
+  }
+
+  broadcastParty(party) {
+    if (!party) return;
+    const payload = { t: 'party', ...this.partyPayload(party) };
+    for (const sid of party.members) this.sendTo(this.sessions.get(sid), payload);
+  }
+
+  broadcastPresence(s, online) {
+    if (s.matchId) {
+      const m = this.matches.get(s.matchId);
+      if (m) for (const sid of m.humanSids) if (sid !== s.sid) this.sendTo(this.sessions.get(sid), { t: 'presence', matchId: m.id, name: s.name, online });
+    }
+  }
+
+  removeSession(s) {
+    if (s.group) this.cancelGroup(s.group, null);
+    if (s.partyCode) this.leaveParty(s, true);
+    if (s.matchId) this.leaveMatchFor(s);
+    this.sessions.delete(s.sid);
+    this.byToken.delete(s.token);
+    this.byName.delete(s.name.toLowerCase());
+  }
+}
+
+module.exports = { Hub, MODES, PARTY_CAP, COUNTDOWN_MS, GRACE_MS, PARTY_IDLE_MS, EXPIRED_MEMORY_MS, INVITE_TTL_MS, ProtoError, normalizeCode, buildTeams };
