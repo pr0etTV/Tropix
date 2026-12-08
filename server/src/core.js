@@ -93,6 +93,9 @@ class Hub {
       leaveMatch: this.onLeaveMatch,
       friendsStatus: this.onFriendsStatus,
       pos: this.onPos,
+      botState: this.onBotState,
+      botShot: this.onBotShot,
+      botHit: this.onBotHit,
       shot: this.onShot,
       hit: this.onHit,
       died: this.onDied,
@@ -164,6 +167,7 @@ class Hub {
       if (now - at >= EXPIRED_MEMORY_MS) this.expired.delete(code);
     }
     for (const q of [...this.queues.values()]) this.processQueue(q, now);
+    for (const m of this.matches.values()) this.serviceRespawns(m, now);
     for (const [id, m] of [...this.matches]) {
       if (m.humanSids.size === 0) this.matches.delete(id);
     }
@@ -400,6 +404,8 @@ class Hub {
   onHit(conn, msg) {
     const { s, m, entry } = this.matchCtx(conn);
     if (!this.rateOk(s, 'hit', 40)) return;
+    if (m.over) return;
+    if (typeof msg.name === 'string' && m.bots.has(msg.name)) return this.hitBot(m, s, entry, msg);
     const target = this.byName.get(String(msg.name || '').toLowerCase());
     const te = target && target.matchId === m.id ? m.roster.find((e) => e.sid === target.sid) : null;
     if (!te || te.left || te.sid === s.sid) return; // not a human in this match
@@ -415,7 +421,154 @@ class Hub {
     if (!this.rateOk(s, 'died', 10)) return;
     entry.alive = false;
     const by = typeof msg.by === 'string' ? msg.by.slice(0, 20) : 'Unknown';
+    const killer = m.roster.find((e) => e.name === by);
+    if (killer && killer.team !== entry.team && !m.over) this.addKill(m, killer.team);
     this.relayToMatch(m, s.sid, { t: 'elim', victim: s.name, by });
+    this.checkOutcome(m);
+  }
+
+// ---- server-owned bots and match outcome ----
+  // The bot host (first human in the roster) runs bot AI on their client and reports bot positions.
+  // The server owns bot health, validates every bot message, and decides round and match outcomes.
+  onBotState(conn, msg) {
+    const { s, m } = this.matchCtx(conn);
+    if (m.botHostSid !== s.sid || m.over) return;
+    if (!this.rateOk(s, 'botState', 15)) return;
+    if (!Array.isArray(msg.bots) || msg.bots.length > 12) return;
+    const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+    const list = [];
+    for (const b of msg.bots) {
+      if (!b || typeof b.name !== 'string') continue;
+      const bot = m.bots.get(b.name);
+      if (!bot || !['x', 'y', 'z', 'yaw', 'pitch'].every((k) => isNum(b[k]))) continue;
+      if (Math.abs(b.x) > 500 || Math.abs(b.z) > 500 || b.y < -50 || b.y > 300) continue;
+      list.push({ name: b.name, x: b.x, y: b.y, z: b.z, yaw: b.yaw, pitch: b.pitch, crouch: !!b.crouch, air: !!b.air,
+        cur: typeof b.cur === 'string' && b.cur.length <= 12 ? b.cur : 'ar', alive: bot.alive, life: bot.life });
+    }
+    this.relayToMatch(m, s.sid, { t: 'bots', list });
+  }
+
+  onBotShot(conn, msg) {
+    const { s, m } = this.matchCtx(conn);
+    if (m.botHostSid !== s.sid || m.over) return;
+    if (!this.rateOk(s, 'botShot', 30)) return;
+    if (typeof msg.name !== 'string' || !m.bots.has(msg.name)) return;
+    const vec = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 500);
+    if (!vec(msg.o) || !vec(msg.d)) return;
+    const w = typeof msg.w === 'string' && msg.w.length <= 12 ? msg.w : 'ar';
+    this.relayToMatch(m, s.sid, { t: 'peerShot', name: msg.name, o: msg.o, d: msg.d, w });
+  }
+
+  // Bot host reports a bot hitting a human. The server checks the bot is alive and on the other team.
+  onBotHit(conn, msg) {
+    const { s, m } = this.matchCtx(conn);
+    if (m.botHostSid !== s.sid || m.over) return;
+    if (!this.rateOk(s, 'botHit', 40)) return;
+    const bot = m.bots.get(msg.bot);
+    if (!bot || !bot.alive) return;
+    const victim = m.roster.find((e) => !e.bot && e.name === msg.name);
+    if (!victim || victim.left || !victim.alive || victim.team === bot.team) return;
+    if (!Number.isInteger(msg.dmg) || msg.dmg < 1 || msg.dmg > 200) return;
+    const target = this.sessions.get(victim.sid);
+    const w = typeof msg.w === 'string' && msg.w.length <= 12 ? msg.w : 'ar';
+    this.sendTo(target, { t: 'hurt', from: bot.name, dmg: msg.dmg, head: !!msg.head, w });
+  }
+
+  // A human hit a bot: the server subtracts life, announces it, and handles the kill.
+  hitBot(m, s, entry, msg) {
+    const bot = m.bots.get(msg.name);
+    if (!bot || !bot.alive || bot.team === entry.team) return;
+    if (!Number.isInteger(msg.dmg) || msg.dmg < 1 || msg.dmg > 200) return;
+    bot.life = Math.max(0, bot.life - msg.dmg);
+    if (bot.life <= 0) {
+      bot.alive = false;
+      this.addKill(m, entry.team);
+      if (m.mode === 'duel') bot.respawnAt = this.now() + 900;
+    }
+    this.broadcastBotVital(m, bot, s.name);
+    this.checkOutcome(m);
+  }
+
+  broadcastBotVital(m, bot, by) {
+    const msg = { t: 'botVital', name: bot.name, life: bot.life, alive: bot.alive, by };
+    for (const sid of m.humanSids) this.sendTo(this.sessions.get(sid), msg);
+  }
+
+  addKill(m, team) {
+    m.kills[team] = (m.kills[team] || 0) + 1;
+  }
+
+  serviceRespawns(m, now) {
+    if (m.over) return;
+    for (const bot of m.bots.values()) {
+      if (!bot.alive && bot.respawnAt && now >= bot.respawnAt) {
+        bot.life = 200;
+        bot.alive = true;
+        bot.respawnAt = null;
+        this.broadcastBotVital(m, bot, null);
+      }
+    }
+  }
+
+  teamsOf(m) {
+    return [...new Set(m.roster.map((e) => e.team))];
+  }
+
+  // Teams that still have at least one living unit (humans not left, bots alive).
+  aliveTeams(m) {
+    const alive = new Set();
+    for (const e of m.roster) {
+      const up = e.bot ? m.bots.get(e.name).alive : e.alive && !e.left;
+      if (up) alive.add(e.team);
+    }
+    return alive;
+  }
+
+  checkOutcome(m) {
+    if (m.over) return;
+    const teams = this.teamsOf(m);
+    if (m.mode === 'duel') {
+      const winner = teams.find((t) => (m.kills[t] || 0) >= 10);
+      if (winner !== undefined) this.endOutcome(m, winner, {});
+      return;
+    }
+    const alive = this.aliveTeams(m);
+    if (m.mode === 'br') {
+      for (const t of teams) if (!alive.has(t) && m.placements[t] === undefined) m.placements[t] = alive.size + 1;
+      if (alive.size <= 1) {
+        const winner = alive.size === 1 ? [...alive][0] : null;
+        if (winner !== null) m.placements[winner] = 1;
+        this.endOutcome(m, winner, { placements: m.placements });
+      }
+      return;
+    }
+    if (m.mode === 'box' && teams.length === 2 && alive.size < 2) {
+      const winner = alive.size === 1 ? [...alive][0] : null;
+      if (winner !== null) m.rounds[winner] = (m.rounds[winner] || 0) + 1;
+      if (winner !== null && m.rounds[winner] >= 3) {
+        this.endOutcome(m, winner, { scores: m.rounds });
+        return;
+      }
+      this.resetRound(m);
+      for (const sid of m.humanSids) this.sendTo(this.sessions.get(sid), { t: 'outcome', kind: 'roundEnd', winner, scores: m.rounds });
+    }
+  }
+
+  resetRound(m) {
+    m.round = (m.round || 1) + 1;
+    for (const bot of m.bots.values()) {
+      bot.life = 200;
+      bot.alive = true;
+      bot.respawnAt = null;
+      this.broadcastBotVital(m, bot, null);
+    }
+    for (const e of m.roster) if (!e.bot) e.alive = true;
+  }
+
+  endOutcome(m, winner, extra) {
+    m.over = true;
+    const msg = { t: 'matchEnd', winner, kills: m.kills, scores: extra.scores || m.rounds, placements: extra.placements || {} };
+    for (const sid of m.humanSids) this.sendTo(this.sessions.get(sid), msg);
   }
 
   // ---- parties --------------------------------------------------------------
@@ -535,6 +688,14 @@ class Hub {
     });
     const match = { id: matchId, mode: q.mode, startedAt: now, roster, humanSids: new Set(), seed: crypto.randomInt(2 ** 31 - 1) };
     this.matches.set(matchId, match);
+    match.over = false;
+    match.kills = {};
+    match.rounds = {};
+    match.placements = {};
+    match.bots = new Map();
+    for (const e of roster) if (e.bot) match.bots.set(e.name, { name: e.name, team: e.team, life: 200, alive: true, respawnAt: null });
+    const firstHuman = roster.find((e) => !e.bot);
+    match.botHostSid = firstHuman ? firstHuman.sid : null;
 
     q.groups = q.groups.filter((g) => !placed.includes(g));
     for (const g of placed) {
@@ -627,6 +788,7 @@ class Hub {
       matchId: m.id,
       mode: m.mode,
       seed: m.seed,
+      botHost: m.botHostSid === s.sid,
       team: me ? me.team : null,
       roster: m.roster.map((e) => {
         if (e.bot) return { team: e.team, name: e.name, bot: true };

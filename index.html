@@ -1096,7 +1096,7 @@ function feed(t){const d=document.createElement('div');d.textContent=t;$('#feed'
 function dnum(x,y,z,txt,col,big){dnums.push({x,y,z,txt,col,big,t:0})}
 function muzzleWorld(e,out){const m=e.rig.muzzle;if(m&&e.rig.heldName&&e.rig.heldName!=='pick'){m.updateWorldMatrix(true,false);m.getWorldPosition(V1);out[0]=V1.x;out[1]=V1.y;out[2]=V1.z}else{out[0]=e.x;out[1]=eyePos(e)-.2;out[2]=e.z}return out}
 /* ---- damage ---- */
-function damage(t,amt,src,head,wname){if(!t.alive||(match&&match.frozen&&!match.canHurt))return;if(t.remote){if(src&&src.isMe){netHit(t,amt,head,wname);hitMarker(head);dnum(t.x,t.y+2,t.z,Math.round(amt),head?'#ffd23a':'#ffffff',head)}return}
+function damage(t,amt,src,head,wname){if(!t.alive||(match&&match.frozen&&!match.canHurt))return;if(NET.match&&(t.remote||t.isBot)){if(src&&src.isMe){netHit(t,amt,head,wname);hitMarker(head);dnum(t.x,t.y+2,t.z,Math.round(amt),head?'#ffd23a':'#ffffff',head)}else if(src&&src.isBot&&t.remote&&NET.botHost){netBotHit(src,t,amt,head,wname)}return}
  if(t.downed){t.downHp-=amt*.6;if(src&&src.isMe)hitMarker(true);if(t.downHp<=0)eliminate(t,src,wname);return}
  const had=t.sh;let s=Math.min(t.sh,amt);t.sh-=s;amt-=s;if(had>0&&t.sh<=0)shieldBreakFx(t);t.hp-=amt;t.hurtT=1.5;t.lastHit=src;
  if(src){src.dmg+=s+amt;if(src.isMe){hitMarker(head);dnum(t.x,t.y+2,t.z,Math.round(s+amt),head?'#ffd23a':(s>amt?'#7fd8ff':'#ffffff'),head);sfx(head?'head':'hit',.7)}}
@@ -1122,7 +1122,7 @@ function fireWeapon(e,dirOverride){const wn=e.cur,w=WEAP[wn],iv=e.inv[wn];if(!w|
   if(p<3||wn!=='shotgun')tracer(mz,hp,w.tr);
   if(tgt){let d=w.dmg*mult*(hd?(w.head||1.5):1);if(wn==='shotgun'&&bt>18)d*=Math.max(.3,1-(bt-18)/35);damage(tgt,d,e,hd,wn);sparks(hp,'#ff6a6a',3,2);anyHit=true}
   else if(rw.hit){sparks(hp,'#fff4c0',3,2);if(rw.p)hurtPiece(rw.p,wn==='sniper'?60:w.dmg*(w.pellets>1?1.2:.5),true)}}
- flash(mz,w.tr,wn==='shotgun'?1.8:1.2);if(e.isMe)netShot([ox,oy,oz],[dx,dy,dz],wn);const dist=e.isMe?0:Math.hypot(e.x-me.x,e.z-me.z);if(dist<70)sfx(w.snd,e.isMe?1:clamp(1-dist/70,.05,.7));
+ flash(mz,w.tr,wn==='shotgun'?1.8:1.2);if(e.isMe)netShot([ox,oy,oz],[dx,dy,dz],wn);else if(e.isBot)netBotShot(e,[ox,oy,oz],[dx,dy,dz],wn);const dist=e.isMe?0:Math.hypot(e.x-me.x,e.z-me.z);if(dist<70)sfx(w.snd,e.isMe?1:clamp(1-dist/70,.05,.7));
  if(e.isMe){ctl.recoil+=w.kick;me.pitch=clamp(me.pitch+w.kick*.5,-1.3,1.4);if(iv.mag<=0)startReload(e)}
  return true}
 function swingPick(e){if(e.cd>0||e.downed)return;e.cd=.5;e.swing=1;let ox=e.x,oy=eyePos(e),oz=e.z,cp=Math.cos(e.pitch),dx=Math.sin(e.yaw)*cp,dy=Math.sin(e.pitch),dz=Math.cos(e.yaw)*cp;
@@ -1174,7 +1174,7 @@ function editClose(apply){if(!edit)return;const e=edit;edit=null;scene.remove(e.
 /* ============ bots + game modes ============ */
 let hudDirty=true;
 const ctl={keys:new Set(),lmb:false,rmb:false,ads:false,recoil:0,locked:false,fallback:false,mx:0,my:0,lastX:0,lastY:0,haveMousePos:false,bt:0,wheel:false,suspend:false,paused:false,emT:0};
-function nearestEnemy(b,range){let best=null,bd=range*range;for(const o of ents){if(!o.alive||o.team===b.team||o.remote)continue;const d=(o.x-b.x)**2+(o.z-b.z)**2+((o.y-b.y)*1.5)**2;if(d<bd){bd=d;best=o}}return best}
+function nearestEnemy(b,range){let best=null,bd=range*range;for(const o of ents){if(!o.alive||o.team===b.team||o.remote||(NET.match&&b.isBot&&o.isBot))continue;const d=(o.x-b.x)**2+(o.z-b.z)**2+((o.y-b.y)*1.5)**2;if(d<bd){bd=d;best=o}}return best}
 function botWeapon(b,d){const has=n=>!!b.inv[n];if(d<9&&has('shotgun'))return'shotgun';if(d>70&&has('sniper'))return'sniper';if(d<20&&has('smg'))return'smg';if(has('ar'))return'ar';if(has('smg'))return'smg';if(has('shotgun'))return'shotgun';if(has('sniper'))return'sniper';return'pick'}
 function reviveTick(r,t,dt){if(!t||!t.downed||!r.alive||r.downed)return false;r.revT+=dt;r.revTarget=t;if(r.revT>=5){t.downed=false;t.hp=35;t.sh=0;t.downHp=0;r.revT=0;r.revTarget=null;if(t.isMe){toast('You were revived');sfx('ok')}feed(r.name+' revived '+t.name);return true}return false}
 function botThink(b,dt){const A=b.ai,sk=b.skill||.6;A.t-=dt;A.bt-=dt;A.react-=dt;A.losT=(A.losT||0)-dt;b.wx=0;b.wz=0;b.wantJump=false;b.wantSprint=false;b.crouch=false;
@@ -1221,13 +1221,13 @@ function startMatch(modeId,party,net){
  me=mkEnt(baseMe);ents.push(me);match={mode:modeId,t:0,over:false,frozen:true,count:3.99,lastN:4,botsMove:false,kills:0,score:[0,0]};
  const ally=party&&party.length?party[0]:pick(BOTNAMES)+(10+(Math.random()*89|0));
  if(modeId==='duel'){me.infMats=true;loadout(me,['shotgun','ar','smg','sniper'],1);const b=addBot({team:1,skill:.55,infMats:true});loadout(b,['shotgun','ar','smg','sniper'],1);ents.push(b);spawnEnt(me,world.spawns[0]);spawnEnt(b,world.spawns[1]);selectWeapon(me,'ar');
-  match.goal=10;match.onElim=(t,s)=>{if(match.over)return;t.respawn=.9;if(s&&s.isMe)match.kills++;const k0=ents[0].kills,k1=ents[1].kills;if(k0>=match.goal||k1>=match.goal)endMatch(k0>=match.goal)};
+  match.goal=10;match.onElim=(t,s)=>{if(match.over)return;t.respawn=.9;if(s&&s.isMe)match.kills++;const k0=ents[0].kills,k1=ents[1].kills;if(!NET.match&&(k0>=match.goal||k1>=match.goal))endMatch(k0>=match.goal)};
   match.update=dt=>{for(const e of ents)if(!e.alive&&e.respawn>0){e.respawn-=dt;if(e.respawn<=0){const o=ents.find(x=>x!==e);const far=world.spawns.slice().sort((a,b)=>Math.hypot(b.x-o.x,b.z-o.z)-Math.hypot(a.x-o.x,a.z-o.z))[0];spawnEnt(e,far);e.sh=100;if(e.isBot)e.ai.tar=null}}
    $('#scoreInfo').textContent='You '+ents[0].kills+'  :  '+ents[1].kills+' '+ents[1].name+'   (first to '+match.goal+')'}}
  else if(modeId==='box'){const mkTeam=()=>{};me.infMats=true;loadout(me,['shotgun','ar'],1);const a=addBot({team:0,name:ally,skill:.65,infMats:true});loadout(a,['shotgun','ar'],1);const e1=addBot({team:1,skill:.6,infMats:true}),e2=addBot({team:1,skill:.6,infMats:true});loadout(e1,['shotgun','ar'],1);loadout(e2,['shotgun','ar'],1);ents.push(a,e1,e2);
   const place=()=>{clearBuilds();if(world.barrier&&world.barrier.dead)world.barrier=addBlock(-20,0,-.4,20,22,.4,'#35f0ff',{glass:1});ents.forEach((e,i)=>{spawnEnt(e,world.spawns[i===0?0:i===1?1:i===2?2:3]);e.cur='ar';e.build=null;equipVisual(e);e.sh=100;e.ai.tar=null});match.frozen=true;match.count=3.99;match.lastN=4;match.phase='count';match.round++};
   match.round=0;match.phase='count';match.rw=[0,0];place();selectWeapon(me,'ar');
-  match.onElim=(t,s)=>{if(match.over||match.phase!=='fight')return;const a0=ents.some(e=>e.team===0&&e.alive),a1=ents.some(e=>e.team===1&&e.alive);if(!a0||!a1){const w=a0?0:1;match.rw[w]++;match.phase='end';match.pt=3;banner(w===0?'Round won':'Round lost','Score '+match.rw[0]+' : '+match.rw[1],2.8);sfx(w===0?'win':'bad')}};
+  match.onElim=(t,s)=>{if(match.over||match.phase!=='fight'||NET.match)return;const a0=ents.some(e=>e.team===0&&e.alive),a1=ents.some(e=>e.team===1&&e.alive);if(!a0||!a1){const w=a0?0:1;match.rw[w]++;match.phase='end';match.pt=3;banner(w===0?'Round won':'Round lost','Score '+match.rw[0]+' : '+match.rw[1],2.8);sfx(w===0?'win':'bad')}};
   match.update=dt=>{$('#scoreInfo').textContent='Round '+match.round+'   '+match.rw[0]+' : '+match.rw[1]+'   (best of 5)';if(match.phase==='end'){match.pt-=dt;if(match.pt<=0){if(match.rw[0]>=3||match.rw[1]>=3)endMatch(match.rw[0]>=3);else place()}}
    if(match.phase==='count'&&!match.frozen){match.phase='fight';if(world.barrier&&!world.barrier.dead){sparks([0,10,0],'#35f0ff',30,10);removePiece(world.barrier);sfx('go')}}}}
  else{me.mats=300;me.infMats=false;const dn=n=>{const t=new Array(5).fill(0).map((_,i)=>i);return t};
@@ -1239,7 +1239,7 @@ function startMatch(modeId,party,net){
   const PH=[{r:100,wait:28,shrink:26,dmg:1},{r:64,wait:22,shrink:22,dmg:2},{r:36,wait:16,shrink:16,dmg:4},{r:16,wait:12,shrink:14,dmg:6},{r:3,wait:8,shrink:10,dmg:9}];match.PH=PH;
   const nextPh=()=>{const s=world.storm;s.phase++;const p=PH[Math.min(s.phase,PH.length-1)];s.from=s.r;s.to=p.r;s.c0=[s.cx,s.cz];const nr=net?rng((net.seed+s.phase*7919)|0):Math.random;const a=nr()*TAU,d=nr()*Math.max(0,s.from-p.r-4);s.c1=[s.cx+Math.cos(a)*d,s.cz+Math.sin(a)*d];s.t=0;s.state='wait';s.dmg=p.dmg;s.wait=p.wait;s.shrink=p.shrink;banner('Storm forming','Next circle in '+p.wait+'s',3)};
   match.nextPh=nextPh;nextPh();world.storm.t=-6;
-  match.onElim=(t,s)=>{if(match.over)return;const teams=new Set(ents.filter(e=>e.alive).map(e=>e.team));if(!teams.has(0))endMatch(false,teams.size+1);else if(teams.size===1)endMatch(true,1)};
+  match.onElim=(t,s)=>{if(match.over||NET.match)return;const teams=new Set(ents.filter(e=>e.alive).map(e=>e.team));if(!teams.has(0))endMatch(false,teams.size+1);else if(teams.size===1)endMatch(true,1)};
   match.update=dt=>{const s=world.storm;s.t+=dt;if(s.state==='wait'&&s.t>=s.wait){s.state='shrink';s.t=0;toast('The storm is closing in')}
    if(s.state==='shrink'){const k=clamp(s.t/s.shrink,0,1);s.r=lerp(s.from,s.to,k);s.cx=lerp(s.c0[0],s.c1[0],k);s.cz=lerp(s.c0[1],s.c1[1],k);if(k>=1&&s.phase<PH.length-1)nextPh()}
    world.stormMesh.scale.set(s.r,1,s.r);world.stormMesh.position.x=s.cx;world.stormMesh.position.z=s.cz;
@@ -1609,20 +1609,23 @@ function bindPeers(net){
  for(const e of net.roster)if(!map.has(e.team))map.set(e.team,k++);
  const used=new Set();
  for(const h of net.roster){
-  if(h.bot||h.name===G.name)continue;
+  if(!h.bot&&h.name===G.name)continue;
   const L=map.get(h.team);
   const b=ents.find(x=>!x.remote&&x.isBot&&x.team===L&&!used.has(x));
   if(!b)continue;
   used.add(b);
-  b.isBot=false;b.remote=true;b.name=h.name;b.snap=null;b.netSeen=false;
-  const c=h.cos||{};
-  if(c.skin&&byId('skin',c.skin)){scene.remove(b.rig.root);b.skinId=c.skin;b.rig=makeRig(byId('skin',c.skin));scene.add(b.rig.root);b.rigK=null}
-  if(c.pick&&byId('pick',c.pick))b.pickId=c.pick;
-  if(c.wrap&&byId('wrap',c.wrap))b.wrapId=c.wrap;
+  b.name=h.name;
+  if(h.bot&&net.botHost)continue; // the bot host keeps running this bot's AI
+  b.isBot=false;b.remote=true;b.snap=null;b.netSeen=false;b.alive=true;b.rig.root.visible=true;
+  if(!h.bot){
+   const c=h.cos||{};
+   if(c.skin&&byId('skin',c.skin)){scene.remove(b.rig.root);b.skinId=c.skin;b.rig=makeRig(byId('skin',c.skin));scene.add(b.rig.root);b.rigK=null}
+   if(c.pick&&byId('pick',c.pick))b.pickId=c.pick;
+   if(c.wrap&&byId('wrap',c.wrap))b.wrapId=c.wrap;
+  }
   b.rigP=null;
   loadout(b,['ar','shotgun','smg','sniper'],1);
   equipVisual(b);
-  b.alive=true;b.rig.root.visible=true;
  }
 }
 // Remote players: move smoothly toward the last state the server relayed.
@@ -1667,7 +1670,7 @@ function netOnHurt(m){
 function netTick(dt){
  if(!NET.match||!NET.ws||NET.ws.readyState!==1||!me||!inGame)return;
  netAcc+=dt;if(netAcc<.1)return;netAcc=0;
- netRaw({t:'pos',x:+me.x.toFixed(2),y:+me.y.toFixed(2),z:+me.z.toFixed(2),yaw:+me.yaw.toFixed(3),pitch:+me.pitch.toFixed(3),crouch:!!me.crouch,air:!me.ground,cur:String(me.cur||'pick').slice(0,12),alive:!!me.alive,hp:Math.round(clamp(me.hp,0,150)),sh:Math.round(clamp(me.sh,0,200))},NET.ws);
+ if(NET.botHost)netBotState();netRaw({t:'pos',x:+me.x.toFixed(2),y:+me.y.toFixed(2),z:+me.z.toFixed(2),yaw:+me.yaw.toFixed(3),pitch:+me.pitch.toFixed(3),crouch:!!me.crouch,air:!me.ground,cur:String(me.cur||'pick').slice(0,12),alive:!!me.alive,hp:Math.round(clamp(me.hp,0,150)),sh:Math.round(clamp(me.sh,0,200))},NET.ws);
 }
 function netShot(o,d,w){
  if(!NET.match||!NET.ws||NET.ws.readyState!==1)return;
@@ -1688,6 +1691,46 @@ function netPresence(m){
   if(e){e.alive=false;e.rig.root.visible=false}
   feed(m.name+' left the match');
  }else if(e){feed(m.name+(m.online?' reconnected':' disconnected'))}
+}
+// Bot host: the one player whose client runs bot AI. Other clients show bots as remote characters.
+function netBotState(){
+ const bots=ents.filter(e=>e.isBot&&!e.remote&&e.name);
+ if(!bots.length)return;
+ netRaw({t:'botState',bots:bots.map(e=>({name:e.name,x:+e.x.toFixed(2),y:+e.y.toFixed(2),z:+e.z.toFixed(2),yaw:+e.yaw.toFixed(3),pitch:+e.pitch.toFixed(3),crouch:!!e.crouch,air:!e.ground,cur:String(e.cur||'ar').slice(0,12)}))},NET.ws);
+}
+function netBotShot(e,o,d,w){
+ if(!NET.botHost||!NET.match||!NET.ws||NET.ws.readyState!==1)return;
+ const r=v=>+v.toFixed(2);
+ netRaw({t:'botShot',name:e.name,o:[r(o[0]),r(o[1]),r(o[2])],d:[r(d[0]),r(d[1]),r(d[2])],w:String(w).slice(0,12)},NET.ws);
+}
+function netBotHit(src,t,amt,head,w){
+ if(!NET.match||!NET.ws||NET.ws.readyState!==1)return;
+ netRaw({t:'botHit',bot:src.name,name:t.name,dmg:Math.max(1,Math.min(200,Math.round(amt))),head:!!head,w:String(w||'ar').slice(0,12)},NET.ws);
+}
+// Server-owned bot health. The bot host applies it to its own bot; others show it via the bots list.
+function netBotVital(m){
+ const e=ents.find(x=>x.name===m.name&&x.isBot&&!x.remote);
+ if(!e){if(!m.alive&&m.by)feed(m.by+' eliminated '+m.name);return}
+ e.hp=Math.min(100,m.life);e.sh=Math.max(0,m.life-100);
+ if(!m.alive&&e.alive){const src=ents.find(x=>x.name===m.by)||null;eliminate(e,src)}
+ else if(m.alive&&!e.alive){e.alive=true;e.rig.root.visible=true}
+}
+// Server decides the box round winner; the client shows it and sets the score from the server.
+function netRoundEnd(m){
+ if(!inGame||!match||match.over||match.mode!=='box')return;
+ match.rw=[m.scores[NET.team]||0,m.scores[NET.otherTeam]||0];
+ match.phase='end';match.pt=3;
+ const won=m.winner===NET.team;
+ banner(won?'Round won':'Round lost','Score '+match.rw[0]+' : '+match.rw[1],2.8);
+ sfx(won?'win':'bad');
+}
+// Server decides the match winner.
+function netMatchEnd(m){
+ if(!inGame||!match||match.over)return;
+ if(match.mode==='box'&&m.scores)match.rw=[m.scores[NET.team]||0,m.scores[NET.otherTeam]||0];
+ const win=m.winner===NET.team;
+ const place=(m.placements&&m.placements[NET.team])||(win?1:2);
+ endMatch(win,place);
 }
 /* ---- boot ---- */
 function enterLobby(){$('#boot').hidden=true;if(!R)initRenderer();initLobbyScene();applyGfx();auVol();showLobby();if(!loopOn){loopOn=true;lastTs=performance.now();schedule(frame)}}
@@ -1796,6 +1839,11 @@ function netOn(m){
   case 'peerShot':{const e=remotePeer(m.name);if(e)remoteShotFx(e,m.o,m.d,m.w);break}
   case 'hurt':netOnHurt(m);break;
   case 'elim':feed(m.by+' eliminated '+m.victim);break;
+  case 'bots':for(const b of m.list){const e=remotePeer(b.name);if(e&&!NET.botHost)netOnPeer({...b,hp:Math.min(100,b.life),sh:Math.max(0,b.life-100)})}break;
+  case 'botVital':netBotVital(m);break;
+  case 'botShot':break;
+  case 'outcome':if(m.kind==='roundEnd')netRoundEnd(m);break;
+  case 'matchEnd':netMatchEnd(m);break;
   case 'error':netError(m);break;
  }
 }
@@ -1812,7 +1860,7 @@ function netStartMatch(m){
  const mine=m.team;
  const allies=m.roster.filter(e=>!e.bot&&e.team===mine&&e.name!==G.name).map(e=>e.name);
  sfx('ok');toast('Match found');
- startMatch(m.mode,allies,{seed:m.seed,roster:m.roster,team:m.team});
+ NET.team=m.team;NET.botHost=!!m.botHost;NET.otherTeam=(m.roster.find(e=>e.team!==m.team)||{}).team;startMatch(m.mode,allies,{seed:m.seed,roster:m.roster,team:m.team,botHost:!!m.botHost});
 }
 function playBtnFromQueue(){
  const b=$('#playBtn'),rt=$('#readyTxt');
